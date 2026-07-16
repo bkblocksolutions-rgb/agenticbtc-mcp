@@ -1,0 +1,49 @@
+{
+  "name": "agenticbtc-mcp",
+  "version": "1.0.14",
+  "description": "Privacy-intelligent payments for AI agents — your privacy, your choice. Universal payment router with Lightning, Strike, Coinbase, PayPal, Venmo support.",
+  "keywords": [
+    "bitcoin",
+    "lightning",
+    "mcp",
+    "ai-agent",
+    "l402",
+    "claude",
+    "payments",
+    "cryptocurrency"
+  ],
+  "type": "module",
+  "main": "src/server.js",
+  "bin": {
+    "agenticbtc-mcp": "bin/agentbtc.js"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/bkblocksolutions-rgb/agenticbtc-mcp.git"
+  },
+  "homepage": "https://agenticbtc.io",
+  "bugs": {
+    "url": "https://github.com/bkblocksolutions-rgb/agenticbtc-mcp/issues"
+  },
+  "author": {
+    "name": "AgenticBTC",
+    "url": "https://agenticbtc.io"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "zod": "^3.22.0"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node bin/agentbtc.js --help"
+  }
+}
