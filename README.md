@@ -8,7 +8,7 @@ AgenticBTC connects MCP-compatible agents to owner-controlled policies, payments
 
 - [Run a no-funds Payment Firewall test](https://agenticbtc.io/payment-firewall?utm_source=npm&utm_medium=package&utm_campaign=mcp-onboarding)
 - [Create a free account and API key](https://agenticbtc.io/activate?utm_source=npm&utm_medium=package&utm_campaign=mcp-onboarding)
-- [Read the setup guide](https://agenticbtc.io/docs/mcp-setup-guide?utm_source=npm&utm_medium=package&utm_campaign=mcp-onboarding)
+- [Follow the setup guide](https://agenticbtc.io/activate?utm_source=npm&utm_medium=package&utm_campaign=mcp-onboarding)
 
 The Payment Firewall test requires no account, wallet, signer, or payment credentials. It evaluates a supplied x402 or MCP payment request and returns an allow or block decision plus a downloadable evidence receipt. It does not move funds.
 
