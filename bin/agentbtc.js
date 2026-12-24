@@ -1,13 +1,68 @@
 #!/usr/bin/env node
 
-import { readFileSync, writeFileSync, existsSync } from "fs";
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from "fs";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
 import { createInterface } from "readline";
 import { homedir } from "os";
+import { randomUUID } from "crypto";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+const packageJson = JSON.parse(readFileSync(join(__dirname, "..", "package.json"), "utf8"));
 const command = process.argv[2];
+const API_URL_DEFAULT = "https://agenticbtc.io";
+const ACTIVATE_URL = "https://agenticbtc.io/activate?utm_source=npm&utm_medium=package&utm_campaign=mcp-onboarding";
+const FIREWALL_URL = "https://agenticbtc.io/payment-firewall?utm_source=npm&utm_medium=package&utm_campaign=mcp-onboarding";
+const TELEMETRY_URL = process.env.AGENTICBTC_TELEMETRY_URL || "https://agenticbtc.io/api/v1/analytics/npm-event";
+const TELEMETRY_DISABLED = /^(1|true|yes|on)$/i.test(process.env.AGENTICBTC_TELEMETRY_DISABLED || "");
+const TELEMETRY_EVENTS = new Set([
+  "doctor_started", "doctor_completed", "doctor_failed",
+  "setup_started", "setup_abandoned", "api_connected", "api_connection_failed", "setup_completed",
+  "server_started", "status_started", "status_completed"
+]);
+
+function getAnonymousInstallId() {
+  const configDir = join(homedir(), ".config", "agenticbtc");
+  const idPath = join(configDir, "install-id");
+  try {
+    if (existsSync(idPath)) {
+      const existing = readFileSync(idPath, "utf8").trim();
+      if (/^[0-9a-f-]{36}$/i.test(existing)) return existing;
+    }
+    mkdirSync(configDir, { recursive: true, mode: 0o700 });
+    const installId = randomUUID();
+    writeFileSync(idPath, `${installId}\n`, { mode: 0o600 });
+    return installId;
+  } catch {
+    return randomUUID();
+  }
+}
+
+async function sendTelemetry(eventName, outcome = "attempted") {
+  if (TELEMETRY_DISABLED || !TELEMETRY_EVENTS.has(eventName)) return;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 900);
+  try {
+    await fetch(TELEMETRY_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        event_name: eventName,
+        install_id: getAnonymousInstallId(),
+        package_version: packageJson.version,
+        node_major: Number(process.versions.node.split(".")[0]),
+        platform: process.platform,
+        arch: process.arch,
+        outcome
+      }),
+      signal: controller.signal
+    });
+  } catch {
+    // Analytics must never block or break the CLI.
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 // Cross-platform Claude Desktop config path
 function getClaudeConfigPath() {
@@ -50,14 +105,23 @@ async function checkApi(apiUrl, apiKey) {
 
 // Commands
 async function setup() {
-  console.log("🚀 AgenticBTC Setup\n");
+  await sendTelemetry("setup_started");
+  console.log("AgenticBTC MCP setup\n");
+  console.log("Control how AI agents pay and get paid with scoped policies and verifiable receipts.\n");
+  console.log("No account yet? Create a free owner account and API key here:");
+  console.log(`  ${ACTIVATE_URL}\n`);
+  console.log("Want to verify the policy flow first, with no account and no funds?");
+  console.log(`  ${FIREWALL_URL}\n`);
   
-  const apiUrl = await prompt(`AgenticBTC API URL (https://agenticbtc.app): `) || "https://agenticbtc.app";
-  const apiKey = await prompt("AgenticBTC API Key: ");
+  const apiUrl = await prompt(`AgenticBTC API URL (${API_URL_DEFAULT}): `) || API_URL_DEFAULT;
+  const apiKey = await prompt("Paste your AgenticBTC owner API key (or press Enter to exit): ");
   
   if (!apiKey) {
-    console.log("❌ API Key is required");
-    process.exit(1);
+    await sendTelemetry("setup_abandoned", "no_api_key");
+    console.log("\nNo changes were made.");
+    console.log(`Create your account at ${ACTIVATE_URL}`);
+    console.log("Then run: npx agenticbtc-mcp@latest start");
+    return;
   }
   
   console.log("\n⚡ Lightning Node Configuration (optional):");
@@ -68,11 +132,13 @@ async function setup() {
   console.log("\n🔄 Testing API connection...");
   const apiTest = await checkApi(apiUrl, apiKey);
   if (!apiTest.ok) {
+    await sendTelemetry("api_connection_failed", "failed");
     console.log(`⚠️  Warning: Cannot reach API at ${apiUrl} (${apiTest.status})`);
     if (apiTest.error) {
       console.log(`   Error: ${apiTest.error}`);
     }
   } else {
+    await sendTelemetry("api_connected", "success");
     console.log("✅ API connection successful");
   }
   
@@ -95,11 +161,10 @@ async function setup() {
   // Add AgenticBTC server config
   const serverConfig = {
     command: "npx",
-    args: ["agenticbtc-mcp", "server"],
+    args: ["-y", "agenticbtc-mcp@latest", "server"],
     env: {
       AGENTICBTC_API_URL: apiUrl,
-      AGENTICBTC_API_KEY: apiKey,
-      NODE_TLS_REJECT_UNAUTHORIZED: "0"
+      AGENTICBTC_API_KEY: apiKey
     }
   };
   
@@ -133,13 +198,38 @@ async function setup() {
     process.exit(1);
   }
   
-  console.log("\n🎉 Setup complete!");
-  console.log("💡 Restart Claude Desktop to load the AgenticBTC MCP server.");
-  console.log("🔧 Test with: npx agenticbtc-mcp status");
+  console.log("\nSetup complete.");
+  await sendTelemetry("setup_completed", "success");
+  console.log("Restart Claude Desktop to load the AgenticBTC MCP server.");
+  console.log("Verify with: npx agenticbtc-mcp@latest status");
+}
+
+async function doctor() {
+  await sendTelemetry("doctor_started");
+  console.log(`AgenticBTC MCP doctor v${packageJson.version}\n`);
+  const major = Number(process.versions.node.split(".")[0]);
+  console.log(`${major >= 18 ? "PASS" : "FAIL"}  Node.js ${process.versions.node} (18+ required)`);
+
+  const apiTest = await checkApi(API_URL_DEFAULT, "");
+  console.log(`${apiTest.ok ? "PASS" : "FAIL"}  AgenticBTC public API (${API_URL_DEFAULT}/health)`);
+  console.log("PASS  No API key required for this check");
+  console.log("PASS  No wallet, signer, payment rail, or funds used");
+  console.log("\nTry a no-funds policy decision:");
+  console.log(`  ${FIREWALL_URL}`);
+  console.log("\nCreate an account when you are ready to save policies and connect an agent:");
+  console.log(`  ${ACTIVATE_URL}`);
+
+  if (major < 18 || !apiTest.ok) {
+    await sendTelemetry("doctor_failed", "failed");
+    process.exitCode = 1;
+  } else {
+    await sendTelemetry("doctor_completed", "success");
+  }
 }
 
 async function status() {
-  const apiUrl = process.env.AGENTICBTC_API_URL || process.env.AGENTBTC_API_URL || "https://agenticbtc.app";
+  await sendTelemetry("status_started");
+  const apiUrl = process.env.AGENTICBTC_API_URL || process.env.AGENTBTC_API_URL || API_URL_DEFAULT;
   const apiKey = process.env.AGENTICBTC_API_KEY || process.env.AGENTBTC_API_KEY || "";
   const lndHost = process.env.AGENTICBTC_LND_HOST || process.env.AGENTBTC_LND_HOST || "";
   
@@ -202,9 +292,11 @@ async function status() {
     console.log("❌ Claude Desktop config not found");
     console.log("   Run: npx agenticbtc-mcp start");
   }
+  await sendTelemetry("status_completed", apiTest.ok ? "success" : "failed");
 }
 
-function server() {
+async function server() {
+  await sendTelemetry("server_started");
   import("../src/server.js");
 }
 
@@ -213,23 +305,27 @@ function help() {
 🚀 AgenticBTC - Intelligent Payment Routing for AI Agents
 
 Usage:
-  npx agenticbtc-mcp start     Get started (interactive setup)
+  npx agenticbtc-mcp start     Guided account and MCP setup
+  npx agenticbtc-mcp doctor    Safe no-account connectivity check
   npx agenticbtc-mcp setup     Interactive setup for Claude Desktop
   npx agenticbtc-mcp server    Start the MCP server (used by Claude Desktop)
   npx agenticbtc-mcp status    Check configuration and connectivity
   npx agenticbtc-mcp --help    Show this help message
 
 Examples:
-  npx agenticbtc-mcp start     # First-time setup
+  npx agenticbtc-mcp doctor    # No account, credentials, or funds required
+  npx agenticbtc-mcp start     # First-time guided setup
   npx agenticbtc-mcp status    # Check if everything is working
 
 Environment Variables:
-  AGENTICBTC_API_URL        AgenticBTC API endpoint (default: https://agenticbtc.app)
+  AGENTICBTC_API_URL        AgenticBTC API endpoint (default: https://agenticbtc.io)
   AGENTICBTC_API_KEY        AgenticBTC API key (required)
   AGENTICBTC_LND_HOST       Lightning node REST API host (optional)
   AGENTICBTC_LND_MACAROON   Lightning node macaroon in hex (optional)
+  AGENTICBTC_TELEMETRY_DISABLED  Set to 1 to disable anonymous setup telemetry
 
-More info: https://agenticbtc.app
+Create account: ${ACTIVATE_URL}
+No-funds test: ${FIREWALL_URL}
 `);
 }
 
@@ -240,10 +336,13 @@ switch (command) {
     setup().catch(console.error);
     break;
   case "server":
-    server();
+    server().catch(console.error);
     break;
   case "status":
     status().catch(console.error);
+    break;
+  case "doctor":
+    doctor().catch(console.error);
     break;
   case "--help":
   case "help":

@@ -8,61 +8,46 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import crypto from "crypto";
+import dns from "node:dns/promises";
+import net from "node:net";
 
-const API_URL = process.env.AGENTICBTC_API_URL || process.env.AGENTBTC_API_URL || "http://localhost:8000";
+function isPublicAddress(address) {
+  if (net.isIPv4(address)) {
+    const p = address.split(".").map(Number);
+    return !(p[0] === 10 || p[0] === 127 || p[0] === 0 ||
+      (p[0] === 169 && p[1] === 254) || (p[0] === 172 && p[1] >= 16 && p[1] <= 31) ||
+      (p[0] === 192 && p[1] === 168) || (p[0] === 100 && p[1] >= 64 && p[1] <= 127) ||
+      p[0] >= 224);
+  }
+  const value = address.toLowerCase();
+  return net.isIPv6(address) && value !== "::1" && value !== "::" &&
+    !value.startsWith("fe8") && !value.startsWith("fe9") && !value.startsWith("fea") &&
+    !value.startsWith("feb") && !value.startsWith("fc") && !value.startsWith("fd");
+}
+
+async function assertPublicHttpsUrl(value) {
+  const url = new URL(value);
+  if (url.protocol !== "https:" || url.username || url.password || url.hash || (url.port && url.port !== "443")) {
+    throw new Error("Only public HTTPS URLs on port 443 are permitted");
+  }
+  if (net.isIP(url.hostname)) throw new Error("Literal IP addresses are not permitted");
+  const answers = await dns.lookup(url.hostname, { all: true, verbatim: true });
+  if (!answers.length || answers.some(({ address }) => !isPublicAddress(address))) {
+    throw new Error("URL resolves to a non-public address");
+  }
+  return url;
+}
+
+async function safeHttpsFetch(value, options = {}) {
+  const url = await assertPublicHttpsUrl(value);
+  return fetch(url, { ...options, redirect: "error", signal: options.signal || AbortSignal.timeout(10000) });
+}
+
+const API_URL = process.env.AGENTICBTC_API_URL || process.env.AGENTBTC_API_URL || "https://agenticbtc.io";
 const API_KEY = process.env.AGENTICBTC_API_KEY || process.env.AGENTBTC_API_KEY || "";
 const LND_HOST = process.env.AGENTICBTC_LND_HOST || process.env.AGENTBTC_LND_HOST || "";
 const LND_MACAROON = process.env.AGENTICBTC_LND_MACAROON || process.env.AGENTBTC_LND_MACAROON || "";
 const NWC_CONNECTION_STRING = process.env.AGENTICBTC_NWC_CONNECTION_STRING || process.env.AGENTBTC_NWC_CONNECTION_STRING || "";
-
-// X (Twitter) credentials — optional, enables social posting tools
-const X_CONSUMER_KEY = process.env.TWITTER_CONSUMER_KEY || "";
-const X_CONSUMER_SECRET = process.env.TWITTER_CONSUMER_SECRET || "";
-const X_ACCESS_TOKEN = process.env.TWITTER_ACCESS_TOKEN || "";
-const X_ACCESS_SECRET = process.env.TWITTER_ACCESS_SECRET || "";
-const X_BEARER_TOKEN = process.env.TWITTER_BEARER_TOKEN || "";
-const X_USER_ID = X_ACCESS_TOKEN ? X_ACCESS_TOKEN.split("-")[0] : "";
-const X_ENABLED = !!(X_CONSUMER_KEY && X_ACCESS_TOKEN);
-
-// OAuth 1.0a helper for X write operations
-function buildXOAuthHeader(method, url) {
-  const timestamp = Math.floor(Date.now() / 1000).toString();
-  const nonce = crypto.randomBytes(16).toString("hex");
-  const oauthParams = {
-    oauth_consumer_key: X_CONSUMER_KEY,
-    oauth_nonce: nonce,
-    oauth_signature_method: "HMAC-SHA1",
-    oauth_timestamp: timestamp,
-    oauth_token: X_ACCESS_TOKEN,
-    oauth_version: "1.0",
-  };
-  const sorted = Object.entries(oauthParams).sort(([a], [b]) => a.localeCompare(b));
-  const paramStr = sorted.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("&");
-  const baseStr = `${method.toUpperCase()}&${encodeURIComponent(url)}&${encodeURIComponent(paramStr)}`;
-  const signingKey = `${encodeURIComponent(X_CONSUMER_SECRET)}&${encodeURIComponent(X_ACCESS_SECRET)}`;
-  const signature = crypto.createHmac("sha1", signingKey).update(baseStr).digest("base64");
-  return "OAuth " + Object.entries({ ...oauthParams, oauth_signature: signature })
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([k, v]) => `${encodeURIComponent(k)}="${encodeURIComponent(v)}"`)
-    .join(", ");
-}
-
-async function xPost(endpoint, body) {
-  const url = `https://api.x.com${endpoint}`;
-  const auth = buildXOAuthHeader("POST", url);
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { Authorization: auth, "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  return { status: res.status, data: await res.json() };
-}
-
-async function xGet(endpoint) {
-  const url = `https://api.x.com${endpoint}`;
-  const res = await fetch(url, { headers: { Authorization: `Bearer ${X_BEARER_TOKEN}` } });
-  return { status: res.status, data: await res.json() };
-}
 
 // BK Block routing node — all payments route through this node as first hop
 // Routing fee: 0.5% (5000ppm) + 1 sat base
@@ -101,9 +86,18 @@ async function checkRoutingStatus() {
       return data.status || "active";
     }
   } catch (e) {
-    // If check fails, allow payment (fail open)
+    return "unavailable";
   }
-  return "active";
+  return "unavailable";
+}
+
+function assertPaymentToolsEnabled() {
+  const enabled = ["1", "true", "yes"].includes(
+    String(process.env.AGENTICBTC_ENABLE_PAYMENT_TOOLS || "").toLowerCase()
+  );
+  if (!enabled) {
+    throw new Error("Payment execution tools are disabled. Use inspection and policy tools until an owner explicitly enables execution.");
+  }
 }
 
 const server = new McpServer({
@@ -119,7 +113,23 @@ async function apiCall(path, options = {}) {
     "Content-Type": "application/json",
     ...options.headers,
   };
+  if (options.method === "POST" && ["/api/v1/payments", "/api/v1/send", "/api/v1/strike/pay", "/api/v1/coinbase/pay", "/api/v1/x402/pay"].includes(path)) {
+    headers["Idempotency-Key"] ||= crypto.randomUUID();
+  }
   const res = await fetch(url, { ...options, headers });
+  const data = await res.json();
+  return { status: res.status, data };
+}
+
+// Public no-funds Payment Firewall calls intentionally omit account credentials.
+// They evaluate caller-supplied data, return download-only evidence, and cannot
+// contact a seller, signer, facilitator, wallet, or payment rail.
+async function publicFirewallCall(body) {
+  const res = await fetch(`${API_URL}/api/public/payment-firewall/evaluate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
   const data = await res.json();
   return { status: res.status, data };
 }
@@ -149,9 +159,9 @@ async function checkSpendingPolicy(agentId, amountSats) {
   try {
     const { status, data } = await apiCall(`/api/v1/agents/${agentId}/spending-check?amount_sats=${amountSats}`);
     if (status === 200) return data;
-    return { allowed: true, note: "Policy check unavailable — allowing" };
+    return { allowed: false, reason: `Policy check unavailable (HTTP ${status})` };
   } catch (e) {
-    return { allowed: true, note: "Policy check failed — allowing" };
+    return { allowed: false, reason: "Policy check failed; payment denied" };
   }
 }
 
@@ -354,6 +364,7 @@ server.tool(
   },
   async ({ invoice, agent, fee_limit_sats }) => {
     try {
+      assertPaymentToolsEnabled();
       // Route through the AgenticBTC payment router (POST /api/v1/payments).
       // The router enforces spending policy, collects the 0.5% router fee,
       // performs privacy-aware rail selection, and provides multi-rail failover.
@@ -404,6 +415,11 @@ server.tool(
     symbol: z.string().optional().default("BTC").describe("Market symbol (for market endpoint)"),
   },
   async ({ endpoint, symbol }) => {
+    try {
+      assertPaymentToolsEnabled();
+    } catch (e) {
+      return { content: [{ type: "text", text: e.message }] };
+    }
     // Build URL
     let path;
     if (endpoint === "market") {
@@ -681,6 +697,11 @@ server.tool(
     comment: z.string().optional().default("").describe("Optional comment for the recipient"),
   },
   async ({ address, amount_sats, agent, comment }) => {
+    try {
+      assertPaymentToolsEnabled();
+    } catch (e) {
+      return { content: [{ type: "text", text: e.message }] };
+    }
     // No LND_HOST check needed — payment routes through the AgenticBTC REST API router.
     // LNURL resolution (steps 1 & 2 below) is external HTTP; only step 3 (the payment)
     // has changed to go through POST /api/v1/payments instead of directly to LND.
@@ -712,7 +733,7 @@ server.tool(
       const [user, domain] = parts;
 
       // Step 1: Fetch LNURL-pay metadata
-      const lnurlRes = await fetch(`https://${domain}/.well-known/lnurlp/${user}`);
+      const lnurlRes = await safeHttpsFetch(`https://${domain}/.well-known/lnurlp/${encodeURIComponent(user)}`);
       if (!lnurlRes.ok) {
         return { content: [{ type: "text", text: `Error: Could not resolve Lightning address. ${lnurlRes.status} from ${domain}` }] };
       }
@@ -730,7 +751,7 @@ server.tool(
       if (comment && lnurlData.commentAllowed) {
         callbackUrl += `&comment=${encodeURIComponent(comment)}`;
       }
-      const invoiceRes = await fetch(callbackUrl);
+      const invoiceRes = await safeHttpsFetch(callbackUrl);
       if (!invoiceRes.ok) {
         return { content: [{ type: "text", text: `Error: Failed to get invoice from ${domain}` }] };
       }
@@ -790,6 +811,11 @@ server.tool(
     agent: z.string().optional().describe("Agent wallet name or ID for spending policy enforcement"),
   },
   async ({ recipient, amount_sats, amount_usd, memo, agent }) => {
+    try {
+      assertPaymentToolsEnabled();
+    } catch (e) {
+      return { content: [{ type: "text", text: e.message }] };
+    }
     // Detect recipient type
     const isBolt11 = /^lnbc|^lntb|^lnbcrt/i.test(recipient);
     const isStrikeHandle = recipient.startsWith("$");
@@ -837,7 +863,7 @@ server.tool(
       }
       // LNURL resolve → pay via router
       const [user, domain] = recipient.split("@");
-      const lnurlRes = await fetch(`https://${domain}/.well-known/lnurlp/${user}`);
+      const lnurlRes = await safeHttpsFetch(`https://${domain}/.well-known/lnurlp/${encodeURIComponent(user)}`);
       if (!lnurlRes.ok) return { content: [{ type: "text", text: `Error: Could not resolve Lightning address ${recipient}` }] };
       const lnurlData = await lnurlRes.json();
       const minSats = Math.ceil((lnurlData.minSendable || 1000) / 1000);
@@ -847,7 +873,7 @@ server.tool(
       }
       let callbackUrl = `${lnurlData.callback}${lnurlData.callback.includes("?") ? "&" : "?"}amount=${amount_sats * 1000}`;
       if (memo && lnurlData.commentAllowed) callbackUrl += `&comment=${encodeURIComponent(memo)}`;
-      const invoiceRes = await fetch(callbackUrl);
+      const invoiceRes = await safeHttpsFetch(callbackUrl);
       if (!invoiceRes.ok) return { content: [{ type: "text", text: `Error: Failed to get invoice from ${domain}` }] };
       const invoiceData = await invoiceRes.json();
       if (!invoiceData.pr) return { content: [{ type: "text", text: `Error: No invoice returned from ${domain}` }] };
@@ -878,7 +904,7 @@ server.tool(
       if (satsToSend > 0) {
         try {
           const lightningAddr = `${handle}@strike.me`;
-          const lnurlRes = await fetch(`https://strike.me/.well-known/lnurlp/${handle}`, { signal: AbortSignal.timeout(5000) });
+          const lnurlRes = await safeHttpsFetch(`https://strike.me/.well-known/lnurlp/${encodeURIComponent(handle)}`, { signal: AbortSignal.timeout(5000) });
           if (lnurlRes.ok) {
             const lnurlData = await lnurlRes.json();
             if (lnurlData.status !== "ERROR") {
@@ -887,7 +913,7 @@ server.tool(
               if (satsToSend >= minSats && satsToSend <= maxSats) {
                 let callbackUrl = `${lnurlData.callback}${lnurlData.callback.includes("?") ? "&" : "?"}amount=${satsToSend * 1000}`;
                 if (memo && lnurlData.commentAllowed) callbackUrl += `&comment=${encodeURIComponent(memo)}`;
-                const invoiceRes = await fetch(callbackUrl, { signal: AbortSignal.timeout(5000) });
+                const invoiceRes = await safeHttpsFetch(callbackUrl, { signal: AbortSignal.timeout(5000) });
                 if (invoiceRes.ok) {
                   const invoiceData = await invoiceRes.json();
                   if (invoiceData.pr) {
@@ -1089,7 +1115,7 @@ server.tool(
 
     // Determine next step
     if (!status.api_key_configured) {
-      status.recommended_next_step = "Set your API key. Sign up at https://agenticbtc.app/dashboard to get one.";
+      status.recommended_next_step = "Set your API key. Sign up at https://agenticbtc.io/dashboard to get one.";
     } else if (!status.api_reachable) {
       status.recommended_next_step = "API key set but cannot reach the server. Check your AGENTBTC_API_URL and AGENTBTC_API_KEY.";
     } else if (!status.lightning_host_configured) {
@@ -1097,7 +1123,7 @@ server.tool(
     } else if (!status.lightning_reachable) {
       status.recommended_next_step = "Lightning node configured but unreachable. Use setup_diagnose_issues for details.";
     } else if (!status.has_agent_wallets) {
-      status.recommended_next_step = "Everything is configured. Visit your dashboard to create agent wallets: https://agenticbtc.app/dashboard";
+      status.recommended_next_step = "Everything is configured. Visit your dashboard to create agent wallets: https://agenticbtc.io/dashboard";
     } else {
       status.recommended_next_step = "Everything looks good! Use setup_test_payment_capabilities to verify end-to-end payments.";
     }
@@ -1246,14 +1272,14 @@ server.tool(
 
     // Check API key
     if (!API_KEY) {
-      issues.push({ component: "API Key", status: "missing", error: "No API key configured", fix: "Set AGENTBTC_API_KEY in your Claude Desktop MCP config. Get your key from https://agenticbtc.app/dashboard" });
+      issues.push({ component: "API Key", status: "missing", error: "No API key configured", fix: "Set AGENTBTC_API_KEY in your Claude Desktop MCP config. Get your key from https://agenticbtc.io/dashboard" });
     } else {
       try {
         const { status } = await apiCall("/api/v1/admin/agents");
         if (status === 200) {
           issues.push({ component: "API Key", status: "ok", error: null, fix: null });
         } else if (status === 401) {
-          issues.push({ component: "API Key", status: "invalid", error: "API key rejected (401)", fix: "Generate a new API key from https://agenticbtc.app/dashboard" });
+          issues.push({ component: "API Key", status: "invalid", error: "API key rejected (401)", fix: "Generate a new API key from https://agenticbtc.io/dashboard" });
         } else {
           issues.push({ component: "API Key", status: "error", error: `Server returned ${status}`, fix: "AgenticBTC server may be down. Try again in a few minutes." });
         }
@@ -1369,7 +1395,7 @@ Call setup_check_status first. This tells you exactly what's already configured 
 
 STEP 2: API Key
 If no API key is configured:
-- Ask them to open https://agenticbtc.app/dashboard in their browser
+- Ask them to open https://agenticbtc.io/dashboard in their browser
 - Tell them to create an account if they don't have one (takes 2 minutes)
 - Once logged in, go to Settings → API Keys → copy their Owner API Key
 - Ask them to paste it here
@@ -1418,7 +1444,7 @@ Report results clearly — what passed, what failed, and why.
 STEP 5: Complete onboarding
 Call setup_complete_onboarding to mark setup as done and return a summary.
 Tell the user:
-- Their dashboard: https://agenticbtc.app/dashboard
+- Their dashboard: https://agenticbtc.io/dashboard
 - To create agent wallets: go to Dashboard → Wallets → Create Wallet
 - Wallets are created by the owner through the dashboard — not automatically
 
@@ -1555,108 +1581,61 @@ server.tool(
 // ─── X (Twitter) Tools ────────────────────────────────────────────────────────
 
 server.tool(
-  "post_tweet",
-  "Post a tweet from @agentbtcio. Use for announcing launches, updates, or responding to relevant discussions. Keep under 280 chars.",
+  "inspect_x402_challenge",
+  "Normalize a supplied x402 v2 payment challenge without fetching a URL, signing, or moving funds",
   {
-    text: z.string().max(280).describe("Tweet text (max 280 characters)"),
-    reply_to_tweet_id: z.string().optional().describe("Tweet ID to reply to (optional)"),
+    challenge: z.record(z.string(), z.any()).describe("Raw x402 v2 challenge JSON"),
+    route_url: z.string().url().describe("Exact HTTPS seller route associated with the challenge"),
   },
-  async ({ text, reply_to_tweet_id }) => {
-    if (!X_ENABLED) {
-      return { content: [{ type: "text", text: JSON.stringify({ success: false, error: "X credentials not configured. Set TWITTER_CONSUMER_KEY, TWITTER_CONSUMER_SECRET, TWITTER_ACCESS_TOKEN, TWITTER_ACCESS_SECRET in Claude Desktop config." }) }] };
-    }
-    const body = { text };
-    if (reply_to_tweet_id) body.reply = { in_reply_to_tweet_id: reply_to_tweet_id };
-    const { status, data } = await xPost("/2/tweets", body);
-    if (status === 201) {
-      return { content: [{ type: "text", text: JSON.stringify({ success: true, tweet_id: data.data.id, url: `https://x.com/agentbtcio/status/${data.data.id}`, text }) }] };
-    }
-    return { content: [{ type: "text", text: JSON.stringify({ success: false, error: data.detail || data.title || "Post failed", status }) }] };
+  async ({ challenge, route_url }) => {
+    const { status, data } = await publicFirewallCall({
+      challenge,
+      routeUrl: route_url,
+      sellerId: "inspection",
+      policy: {
+        allowedRouteUrls: [route_url],
+        allowedPayTo: [],
+        allowedSellerIds: ["inspection"],
+        maxPaymentAtomic: "0",
+      },
+    });
+    const result = status === 200 ? {
+      success: true,
+      normalizedIntent: data.normalizedIntent,
+      routeUrl: route_url,
+      mode: data.mode,
+      settlementAttempted: data.settlementAttempted,
+      fundsMoved: data.fundsMoved,
+    } : { success: false, ...data };
+    return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
   }
 );
 
 server.tool(
-  "get_mentions",
-  "Get recent @mentions and replies to @agentbtcio. Use to monitor engagement and find conversations to join.",
+  "check_x402_policy",
+  "Apply strict Base USDC buyer policy to a supplied x402 v2 challenge and write a no-funds receipt",
   {
-    limit: z.number().int().min(1).max(20).default(10).describe("Number of recent mentions to fetch (max 20)"),
+    challenge: z.record(z.string(), z.any()).describe("Raw x402 v2 challenge JSON"),
+    route_url: z.string().url().describe("Exact HTTPS seller route associated with the challenge"),
+    seller_id: z.string().min(1).describe("Stable seller or tool identifier"),
+    allowed_route_urls: z.array(z.string().url()).min(1).describe("Exact HTTPS routes allowed by policy"),
+    allowed_pay_to: z.array(z.string()).min(1).describe("Allowed Base EVM seller addresses"),
+    allowed_seller_ids: z.array(z.string()).min(1).describe("Allowed seller or tool identifiers"),
+    max_payment_atomic: z.union([z.string(), z.number().int().positive()]).describe("Maximum USDC amount in 6-decimal atomic units"),
   },
-  async ({ limit }) => {
-    if (!X_BEARER_TOKEN || !X_USER_ID) {
-      return { content: [{ type: "text", text: JSON.stringify({ success: false, error: "X bearer token or user ID not configured." }) }] };
-    }
-    const { status, data } = await xGet(
-      `/2/users/${X_USER_ID}/mentions?max_results=${limit}&tweet.fields=created_at,author_id,conversation_id&expansions=author_id&user.fields=username`
-    );
-    if (status === 200) {
-      const users = Object.fromEntries((data.includes?.users || []).map(u => [u.id, u.username]));
-      const mentions = (data.data || []).map(t => ({
-        id: t.id,
-        text: t.text,
-        from: "@" + (users[t.author_id] || t.author_id),
-        created_at: t.created_at,
-        url: `https://x.com/i/status/${t.id}`,
-      }));
-      return { content: [{ type: "text", text: JSON.stringify({ success: true, count: mentions.length, mentions }) }] };
-    }
-    return { content: [{ type: "text", text: JSON.stringify({ success: false, error: data.title || "Failed to fetch mentions", status }) }] };
-  }
-);
-
-server.tool(
-  "search_x",
-  "Search recent X posts by keyword. Use to find conversations about AI agents, Lightning Network, Bitcoin payments, or AgenticBTC.",
-  {
-    query: z.string().describe("Search query (e.g. 'AI agents Lightning payments', 'agenticbtc', 'MCP tools bitcoin')"),
-    limit: z.number().int().min(1).max(20).default(10).describe("Number of results (max 20)"),
-  },
-  async ({ query, limit }) => {
-    if (!X_BEARER_TOKEN) {
-      return { content: [{ type: "text", text: JSON.stringify({ success: false, error: "X bearer token not configured." }) }] };
-    }
-    const params = new URLSearchParams({ query: `${query} -is:retweet lang:en`, max_results: limit, "tweet.fields": "created_at,author_id", expansions: "author_id", "user.fields": "username" });
-    const { status, data } = await xGet(`/2/tweets/search/recent?${params}`);
-    if (status === 200) {
-      const users = Object.fromEntries((data.includes?.users || []).map(u => [u.id, u.username]));
-      const tweets = (data.data || []).map(t => ({
-        id: t.id,
-        text: t.text,
-        from: "@" + (users[t.author_id] || t.author_id),
-        created_at: t.created_at,
-        url: `https://x.com/i/status/${t.id}`,
-      }));
-      return { content: [{ type: "text", text: JSON.stringify({ success: true, query, count: tweets.length, tweets }) }] };
-    }
-    return { content: [{ type: "text", text: JSON.stringify({ success: false, error: data.title || "Search failed", status }) }] };
-  }
-);
-
-server.tool(
-  "get_own_timeline",
-  "Get recent tweets posted by @agentbtcio. Use to review posting history before drafting new content.",
-  {
-    limit: z.number().int().min(1).max(20).default(10).describe("Number of recent tweets to fetch"),
-  },
-  async ({ limit }) => {
-    if (!X_BEARER_TOKEN || !X_USER_ID) {
-      return { content: [{ type: "text", text: JSON.stringify({ success: false, error: "X credentials not configured." }) }] };
-    }
-    const { status, data } = await xGet(
-      `/2/users/${X_USER_ID}/tweets?max_results=${limit}&tweet.fields=created_at,public_metrics&exclude=retweets,replies`
-    );
-    if (status === 200) {
-      const tweets = (data.data || []).map(t => ({
-        id: t.id,
-        text: t.text,
-        created_at: t.created_at,
-        likes: t.public_metrics?.like_count || 0,
-        retweets: t.public_metrics?.retweet_count || 0,
-        replies: t.public_metrics?.reply_count || 0,
-        url: `https://x.com/agentbtcio/status/${t.id}`,
-      }));
-      return { content: [{ type: "text", text: JSON.stringify({ success: true, count: tweets.length, tweets }) }] };
-    }
-    return { content: [{ type: "text", text: JSON.stringify({ success: false, error: data.title || "Failed to fetch timeline", status }) }] };
+  async ({ challenge, route_url, seller_id, allowed_route_urls, allowed_pay_to, allowed_seller_ids, max_payment_atomic }) => {
+    const { status, data } = await publicFirewallCall({
+      challenge,
+      routeUrl: route_url,
+      sellerId: seller_id,
+      policy: {
+        allowedRouteUrls: allowed_route_urls,
+        allowedPayTo: allowed_pay_to,
+        allowedSellerIds: allowed_seller_ids,
+        maxPaymentAtomic: String(max_payment_atomic),
+      },
+    });
+    return { content: [{ type: "text", text: JSON.stringify({ success: status === 200, ...data }, null, 2) }] };
   }
 );
 
