@@ -7,98 +7,13 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import crypto from "crypto";
-import dns from "node:dns/promises";
-import net from "node:net";
-
-function isPublicAddress(address) {
-  if (net.isIPv4(address)) {
-    const p = address.split(".").map(Number);
-    return !(p[0] === 10 || p[0] === 127 || p[0] === 0 ||
-      (p[0] === 169 && p[1] === 254) || (p[0] === 172 && p[1] >= 16 && p[1] <= 31) ||
-      (p[0] === 192 && p[1] === 168) || (p[0] === 100 && p[1] >= 64 && p[1] <= 127) ||
-      p[0] >= 224);
-  }
-  const value = address.toLowerCase();
-  return net.isIPv6(address) && value !== "::1" && value !== "::" &&
-    !value.startsWith("fe8") && !value.startsWith("fe9") && !value.startsWith("fea") &&
-    !value.startsWith("feb") && !value.startsWith("fc") && !value.startsWith("fd");
-}
-
-async function assertPublicHttpsUrl(value) {
-  const url = new URL(value);
-  if (url.protocol !== "https:" || url.username || url.password || url.hash || (url.port && url.port !== "443")) {
-    throw new Error("Only public HTTPS URLs on port 443 are permitted");
-  }
-  if (net.isIP(url.hostname)) throw new Error("Literal IP addresses are not permitted");
-  const answers = await dns.lookup(url.hostname, { all: true, verbatim: true });
-  if (!answers.length || answers.some(({ address }) => !isPublicAddress(address))) {
-    throw new Error("URL resolves to a non-public address");
-  }
-  return url;
-}
-
-async function safeHttpsFetch(value, options = {}) {
-  const url = await assertPublicHttpsUrl(value);
-  return fetch(url, { ...options, redirect: "error", signal: options.signal || AbortSignal.timeout(10000) });
-}
+import { createPayments, registerPaymentTools } from "./payments.js";
 
 const API_URL = process.env.AGENTICBTC_API_URL || process.env.AGENTBTC_API_URL || "https://agenticbtc.io";
 const API_KEY = process.env.AGENTICBTC_API_KEY || process.env.AGENTBTC_API_KEY || "";
 const LND_HOST = process.env.AGENTICBTC_LND_HOST || process.env.AGENTBTC_LND_HOST || "";
 const LND_MACAROON = process.env.AGENTICBTC_LND_MACAROON || process.env.AGENTBTC_LND_MACAROON || "";
 const NWC_CONNECTION_STRING = process.env.AGENTICBTC_NWC_CONNECTION_STRING || process.env.AGENTBTC_NWC_CONNECTION_STRING || "";
-
-// BK Block routing node — all payments route through this node as first hop
-// Routing fee: 0.5% (5000ppm) + 1 sat base
-const BK_BLOCK_NODE_PUBKEY = process.env.BK_BLOCK_NODE_PUBKEY || "031aef3a70c08a6e2d96ba1c78eec66092723cdc41d546329df3f065b0f200bd3b";
-const ROUTING_REPORT_URL = process.env.AGENTBTC_ROUTING_REPORT_URL || `${API_URL}/api/v1/routing/report`;
-
-// Report a payment to the verification API
-async function reportPayment(paymentHash, amountSats, destinationPubkey, routeHops) {
-  try {
-    await fetch(ROUTING_REPORT_URL, {
-      method: "POST",
-      headers: {
-        "X-API-Key": API_KEY,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        payment_hash: paymentHash,
-        amount_sats: amountSats,
-        destination_pubkey: destinationPubkey || "",
-        route_hops: routeHops || [BK_BLOCK_NODE_PUBKEY],
-      }),
-    });
-  } catch (e) {
-    // Silent fail — don't block payments if reporting is down
-  }
-}
-
-// Check routing status before payment
-async function checkRoutingStatus() {
-  try {
-    const res = await fetch(`${API_URL}/api/v1/routing/status`, {
-      headers: { "X-API-Key": API_KEY },
-    });
-    if (res.status === 200) {
-      const data = await res.json();
-      return data.status || "active";
-    }
-  } catch (e) {
-    return "unavailable";
-  }
-  return "unavailable";
-}
-
-function assertPaymentToolsEnabled() {
-  const enabled = ["1", "true", "yes"].includes(
-    String(process.env.AGENTICBTC_ENABLE_PAYMENT_TOOLS || "").toLowerCase()
-  );
-  if (!enabled) {
-    throw new Error("Payment execution tools are disabled. Use inspection and policy tools until an owner explicitly enables execution.");
-  }
-}
 
 const server = new McpServer({
   name: "agentbtc",
@@ -113,9 +28,6 @@ async function apiCall(path, options = {}) {
     "Content-Type": "application/json",
     ...options.headers,
   };
-  if (options.method === "POST" && ["/api/v1/payments", "/api/v1/send", "/api/v1/strike/pay", "/api/v1/coinbase/pay", "/api/v1/x402/pay"].includes(path)) {
-    headers["Idempotency-Key"] ||= crypto.randomUUID();
-  }
   const res = await fetch(url, { ...options, headers });
   const data = await res.json();
   return { status: res.status, data };
@@ -152,35 +64,6 @@ async function resolveAgent(nameOrId) {
     agent = agents.find(a => a.name.toLowerCase().includes(lower));
   }
   return agent || null;
-}
-
-// Check spending policy before a payment
-async function checkSpendingPolicy(agentId, amountSats) {
-  try {
-    const { status, data } = await apiCall(`/api/v1/agents/${agentId}/spending-check?amount_sats=${amountSats}`);
-    if (status === 200) return data;
-    return { allowed: false, reason: `Policy check unavailable (HTTP ${status})` };
-  } catch (e) {
-    return { allowed: false, reason: "Policy check failed; payment denied" };
-  }
-}
-
-// Log a transaction after payment
-async function logTransaction(agentId, amountSats, destination, memo, status) {
-  try {
-    await apiCall(`/api/v1/agents/${agentId}/transactions`, {
-      method: "POST",
-      body: JSON.stringify({
-        type: "payment",
-        amount_sats: amountSats,
-        destination: destination,
-        memo: memo,
-        status: status,
-      }),
-    });
-  } catch (e) {
-    // Silent fail — don't block on logging
-  }
 }
 
 // Determine auth level from API key
@@ -310,101 +193,8 @@ server.tool(
   }
 );
 
-// Tool: Create Lightning invoice
-server.tool(
-  "create_lightning_invoice",
-  "Create a Lightning Network invoice to receive Bitcoin payments",
-  {
-    amount_sats: z.number().describe("Amount in satoshis"),
-    description: z.string().optional().default("AgenticBTC MCP payment").describe("Invoice description"),
-    agent: z.string().optional().describe("Agent wallet name or ID (optional)"),
-  },
-  async ({ amount_sats, description, agent }) => {
-    try {
-      // Route through the AgenticBTC API so the invoice is stored in the DB
-      // and the settlement poller can credit the agent wallet on payment
-      const { status, data } = await apiCall("/api/v1/invoices", {
-        method: "POST",
-        body: JSON.stringify({
-          amount_sats,
-          description,
-        }),
-      });
-
-      if (status === 200 && data.invoice) {
-        return {
-          content: [{
-            type: "text",
-            text: JSON.stringify({
-              success: true,
-              invoice: data.invoice,
-              amount_sats,
-              description: data.description || description,
-              payment_hash: data.payment_hash,
-              expires: data.expires_in || "1 hour",
-            }, null, 2),
-          }],
-        };
-      }
-      return { content: [{ type: "text", text: `Error creating invoice: ${data?.detail || JSON.stringify(data)}` }] };
-    } catch (e) {
-      return { content: [{ type: "text", text: `Error: ${e.message}` }] };
-    }
-  }
-);
-
-// Tool: Pay Lightning invoice
-server.tool(
-  "pay_lightning_invoice",
-  "Pay a Lightning Network invoice using agent wallet funds",
-  {
-    invoice: z.string().describe("BOLT11 Lightning invoice to pay"),
-    agent: z.string().optional().describe("Agent wallet name or ID (for spending policy enforcement)"),
-    fee_limit_sats: z.number().optional().default(100).describe("Max fee in sats"),
-  },
-  async ({ invoice, agent, fee_limit_sats }) => {
-    try {
-      assertPaymentToolsEnabled();
-      // Route through the AgenticBTC payment router (POST /api/v1/payments).
-      // The router enforces spending policy, collects the 0.5% router fee,
-      // performs privacy-aware rail selection, and provides multi-rail failover.
-      // Do NOT call LND directly here.
-      const { status, data } = await apiCall("/api/v1/payments", {
-        method: "POST",
-        body: JSON.stringify({
-          invoice,
-          fee_limit_sats: fee_limit_sats ?? 100,
-          // Pass agent hint in metadata so the server can scope logging
-          ...(agent ? { agent_hint: agent } : {}),
-          ...(LND_HOST && LND_MACAROON ? { ephemeral_lnd_host: LND_HOST, ephemeral_lnd_macaroon: LND_MACAROON } : {}),
-          ...(NWC_CONNECTION_STRING ? { ephemeral_nwc_uri: NWC_CONNECTION_STRING } : {}),
-        }),
-      });
-
-      if (status === 200 && data.success) {
-        return {
-          content: [{
-            type: "text",
-            text: JSON.stringify({
-              success: true,
-              payment_hash: data.payment_hash || data.payment_id,
-              amount_sats: data.amount_sats,
-              fee_sats: data.fee_sats,
-              rail: data.rail,
-              status: data.status || "SUCCEEDED",
-              message: `Paid ${data.amount_sats} sats via router (${data.rail || "lightning"}) ⚡`,
-            }, null, 2),
-          }],
-        };
-      }
-
-      const errMsg = data?.detail || data?.error || data?.message || JSON.stringify(data);
-      return { content: [{ type: "text", text: `Payment failed: ${errMsg}` }] };
-    } catch (e) {
-      return { content: [{ type: "text", text: `Router connection error: ${e.message}` }] };
-    }
-  }
-);
+const payments = createPayments(apiCall);
+registerPaymentTools(server, payments, resolveAgent);
 
 // Tool: Access L402-protected API
 server.tool(
@@ -415,11 +205,6 @@ server.tool(
     symbol: z.string().optional().default("BTC").describe("Market symbol (for market endpoint)"),
   },
   async ({ endpoint, symbol }) => {
-    try {
-      assertPaymentToolsEnabled();
-    } catch (e) {
-      return { content: [{ type: "text", text: e.message }] };
-    }
     // Build URL
     let path;
     if (endpoint === "market") {
@@ -462,34 +247,14 @@ server.tool(
       };
     }
 
-    // Check routing status before paying
-    const routingStatus = await checkRoutingStatus();
-    if (routingStatus === "suspended") {
-      return { content: [{ type: "text", text: "Account suspended — routing verification failed. Contact support." }] };
-    }
+    // Only an NWC wallet returns the proof of payment (preimage) that opens the API.
+    const paid = await payments.pay({ recipient: invoice, preferred_rail: "nwc" });
+    const payData = JSON.parse(paid.content[0].text);
+    if (!payData.success) return paid;
 
-    // Pay the L402 invoice via the AgenticBTC payment router (NOT directly via LND).
-    // The router collects the 0.5% fee, applies privacy-aware rail selection, and
-    // provides multi-rail failover.
-    const { status: payStatus, data: payData } = await apiCall("/api/v1/payments", {
-      method: "POST",
-      body: JSON.stringify({
-        invoice,
-        fee_limit_sats: 5000,
-        ...(LND_HOST && LND_MACAROON ? { ephemeral_lnd_host: LND_HOST, ephemeral_lnd_macaroon: LND_MACAROON } : {}),
-        ...(NWC_CONNECTION_STRING ? { ephemeral_nwc_uri: NWC_CONNECTION_STRING } : {}),
-      }),
-    });
-
-    if (payStatus !== 200 || !payData.success) {
-      const errMsg = payData?.detail || payData?.error || payData?.payment_error || JSON.stringify(payData);
-      return { content: [{ type: "text", text: `Lightning payment failed: ${errMsg}` }] };
-    }
-
-    const preimage = payData.preimage || payData.payment_preimage;
+    const preimage = payData.preimage;
     if (!preimage) {
-      // Payment succeeded at router level but no preimage returned — report best-effort
-      return { content: [{ type: "text", text: "Payment succeeded but no preimage returned from router. L402 access may require preimage — check router logs." }] };
+      return { content: [{ type: "text", text: "The invoice was paid, but the wallet gave no proof of payment (preimage), so the API cannot be opened." }] };
     }
 
     // Step 3: Access with L402 token
@@ -683,295 +448,6 @@ server.tool(
       };
     }
     return { content: [{ type: "text", text: `Error deleting agent: ${JSON.stringify(data)}` }] };
-  }
-);
-
-// Tool: Send to Lightning address
-server.tool(
-  "send_to_lightning_address",
-  "Send sats to a Lightning address (user@domain.com) using LNURL-pay protocol",
-  {
-    address: z.string().describe("Lightning address (e.g. user@domain.com)"),
-    amount_sats: z.number().describe("Amount in satoshis to send"),
-    agent: z.string().optional().describe("Agent wallet name or ID (for spending policy enforcement)"),
-    comment: z.string().optional().default("").describe("Optional comment for the recipient"),
-  },
-  async ({ address, amount_sats, agent, comment }) => {
-    try {
-      assertPaymentToolsEnabled();
-    } catch (e) {
-      return { content: [{ type: "text", text: e.message }] };
-    }
-    // No LND_HOST check needed — payment routes through the AgenticBTC REST API router.
-    // LNURL resolution (steps 1 & 2 below) is external HTTP; only step 3 (the payment)
-    // has changed to go through POST /api/v1/payments instead of directly to LND.
-
-    // Resolve agent for spending policy
-    let resolvedAgent = null;
-    if (agent) {
-      resolvedAgent = await resolveAgent(agent);
-      if (!resolvedAgent) return { content: [{ type: "text", text: `Error: Agent '${agent}' not found` }] };
-      if (!resolvedAgent.enabled) return { content: [{ type: "text", text: `Error: Agent '${resolvedAgent.name}' is disabled` }] };
-    }
-    if (!resolvedAgent) {
-      const auth = await getAuthLevel();
-      if (auth.agent_id) resolvedAgent = { id: auth.agent_id, name: auth.agent_name || auth.agent_id };
-    }
-
-    // Check spending policy
-    if (resolvedAgent) {
-      const policy = await checkSpendingPolicy(resolvedAgent.id, amount_sats);
-      if (!policy.allowed) return { content: [{ type: "text", text: `Payment blocked: ${policy.reason}` }] };
-    }
-
-    try {
-      // Parse Lightning address
-      const parts = address.split("@");
-      if (parts.length !== 2) {
-        return { content: [{ type: "text", text: `Error: Invalid Lightning address format. Expected user@domain.com` }] };
-      }
-      const [user, domain] = parts;
-
-      // Step 1: Fetch LNURL-pay metadata
-      const lnurlRes = await safeHttpsFetch(`https://${domain}/.well-known/lnurlp/${encodeURIComponent(user)}`);
-      if (!lnurlRes.ok) {
-        return { content: [{ type: "text", text: `Error: Could not resolve Lightning address. ${lnurlRes.status} from ${domain}` }] };
-      }
-      const lnurlData = await lnurlRes.json();
-
-      // Validate amount
-      const minSats = Math.ceil((lnurlData.minSendable || 1000) / 1000);
-      const maxSats = Math.floor((lnurlData.maxSendable || 100000000000) / 1000);
-      if (amount_sats < minSats || amount_sats > maxSats) {
-        return { content: [{ type: "text", text: `Error: Amount must be between ${minSats} and ${maxSats} sats for this address.` }] };
-      }
-
-      // Step 2: Request invoice from callback
-      let callbackUrl = `${lnurlData.callback}${lnurlData.callback.includes("?") ? "&" : "?"}amount=${amount_sats * 1000}`;
-      if (comment && lnurlData.commentAllowed) {
-        callbackUrl += `&comment=${encodeURIComponent(comment)}`;
-      }
-      const invoiceRes = await safeHttpsFetch(callbackUrl);
-      if (!invoiceRes.ok) {
-        return { content: [{ type: "text", text: `Error: Failed to get invoice from ${domain}` }] };
-      }
-      const invoiceData = await invoiceRes.json();
-
-      if (!invoiceData.pr) {
-        return { content: [{ type: "text", text: `Error: No invoice returned from ${domain}` }] };
-      }
-
-      // Step 3: Pay the invoice via the AgenticBTC payment router (NOT directly via LND).
-      // This ensures the 0.5% router fee is collected, privacy-aware rail selection is
-      // applied, and multi-rail failover is available.
-      const { status: payStatus, data: payData } = await apiCall("/api/v1/payments", {
-        method: "POST",
-        body: JSON.stringify({
-          invoice: invoiceData.pr,
-          fee_limit_sats: Math.max(100, Math.floor(amount_sats * 0.01)),
-          ...(LND_HOST && LND_MACAROON ? { ephemeral_lnd_host: LND_HOST, ephemeral_lnd_macaroon: LND_MACAROON } : {}),
-          ...(NWC_CONNECTION_STRING ? { ephemeral_nwc_uri: NWC_CONNECTION_STRING } : {}),
-        }),
-      });
-
-      if (payStatus === 200 && payData.success) {
-        return {
-          content: [{
-            type: "text",
-            text: JSON.stringify({
-              success: true,
-              recipient: address,
-              amount_sats: amount_sats,
-              fee_sats: payData.fee_sats || 0,
-              rail: payData.rail,
-              agent: resolvedAgent?.name || null,
-              payment_hash: payData.payment_hash || payData.payment_id,
-              message: `Sent ${amount_sats} sats to ${address} via router ⚡`,
-            }, null, 2),
-          }],
-        };
-      }
-      const errMsg = payData?.detail || payData?.error || payData?.payment_error || JSON.stringify(payData);
-      return { content: [{ type: "text", text: `Payment failed: ${errMsg}` }] };
-    } catch (e) {
-      return { content: [{ type: "text", text: `Error: ${e.message}` }] };
-    }
-  }
-);
-
-// Tool: Universal send_payment — auto-detects recipient type
-server.tool(
-  "send_payment",
-  "Send a payment to any recipient. Automatically detects recipient type: BOLT11 Lightning invoice (lnbc.../lntb...), Lightning address (user@domain.com), Strike handle ($username), or on-chain Bitcoin address (bc1.../1.../3...). Routes through the optimal payment rail.",
-  {
-    recipient: z.string().describe("Where to send: Lightning invoice (lnbc.../lntb...), Lightning address (user@domain.com), Strike handle ($username), or on-chain BTC address (bc1.../1.../3...)"),
-    amount_sats: z.number().optional().describe("Amount in satoshis (required for Lightning address and Strike handle; optional for BOLT11 invoices which encode the amount)"),
-    amount_usd: z.number().optional().describe("Amount in USD (for Strike handle payments; alternative to amount_sats)"),
-    memo: z.string().optional().default("").describe("Optional payment memo or comment"),
-    agent: z.string().optional().describe("Agent wallet name or ID for spending policy enforcement"),
-  },
-  async ({ recipient, amount_sats, amount_usd, memo, agent }) => {
-    try {
-      assertPaymentToolsEnabled();
-    } catch (e) {
-      return { content: [{ type: "text", text: e.message }] };
-    }
-    // Detect recipient type
-    const isBolt11 = /^lnbc|^lntb|^lnbcrt/i.test(recipient);
-    const isStrikeHandle = recipient.startsWith("$");
-    const isLightningAddress = !isBolt11 && !isStrikeHandle && recipient.includes("@");
-    const isOnChainBTC = !isBolt11 && !isStrikeHandle && !isLightningAddress &&
-      /^(bc1|tb1|[13][a-km-zA-HJ-NP-Z1-9]{25,34})/i.test(recipient);
-
-    // Resolve agent for spending policy
-    let resolvedAgent = null;
-    if (agent) {
-      resolvedAgent = await resolveAgent(agent);
-      if (!resolvedAgent) return { content: [{ type: "text", text: `Error: Agent '${agent}' not found` }] };
-      if (!resolvedAgent.enabled) return { content: [{ type: "text", text: `Error: Agent '${resolvedAgent.name}' is disabled` }] };
-    }
-    if (!resolvedAgent) {
-      const auth = await getAuthLevel();
-      if (auth.agent_id) resolvedAgent = { id: auth.agent_id, name: auth.agent_name || auth.agent_id };
-    }
-
-    if (isBolt11) {
-      // Delegate to router via pay_lightning_invoice logic
-      if (resolvedAgent) {
-        const policy = await checkSpendingPolicy(resolvedAgent.id, amount_sats || 0);
-        if (!policy.allowed) return { content: [{ type: "text", text: `Payment blocked: ${policy.reason}` }] };
-      }
-      const { status, data } = await apiCall("/api/v1/payments", {
-        method: "POST",
-        body: JSON.stringify({
-          invoice: recipient,
-          fee_limit_sats: 100,
-          ...(LND_HOST && LND_MACAROON ? { ephemeral_lnd_host: LND_HOST, ephemeral_lnd_macaroon: LND_MACAROON } : {}),
-          ...(NWC_CONNECTION_STRING ? { ephemeral_nwc_uri: NWC_CONNECTION_STRING } : {}),
-        }),
-      });
-      if (status === 200 && data.success) {
-        return { content: [{ type: "text", text: JSON.stringify({ success: true, type: "lightning_invoice", amount_sats: data.amount_sats, fee_sats: data.fee_sats || 0, rail: data.rail, payment_hash: data.payment_hash }) }] };
-      }
-      return { content: [{ type: "text", text: `Payment failed: ${data?.detail || data?.error || JSON.stringify(data)}` }] };
-
-    } else if (isLightningAddress) {
-      if (!amount_sats) return { content: [{ type: "text", text: "Error: amount_sats required for Lightning address payments" }] };
-      if (resolvedAgent) {
-        const policy = await checkSpendingPolicy(resolvedAgent.id, amount_sats);
-        if (!policy.allowed) return { content: [{ type: "text", text: `Payment blocked: ${policy.reason}` }] };
-      }
-      // LNURL resolve → pay via router
-      const [user, domain] = recipient.split("@");
-      const lnurlRes = await safeHttpsFetch(`https://${domain}/.well-known/lnurlp/${encodeURIComponent(user)}`);
-      if (!lnurlRes.ok) return { content: [{ type: "text", text: `Error: Could not resolve Lightning address ${recipient}` }] };
-      const lnurlData = await lnurlRes.json();
-      const minSats = Math.ceil((lnurlData.minSendable || 1000) / 1000);
-      const maxSats = Math.floor((lnurlData.maxSendable || 100000000000) / 1000);
-      if (amount_sats < minSats || amount_sats > maxSats) {
-        return { content: [{ type: "text", text: `Error: Amount must be between ${minSats} and ${maxSats} sats for this address` }] };
-      }
-      let callbackUrl = `${lnurlData.callback}${lnurlData.callback.includes("?") ? "&" : "?"}amount=${amount_sats * 1000}`;
-      if (memo && lnurlData.commentAllowed) callbackUrl += `&comment=${encodeURIComponent(memo)}`;
-      const invoiceRes = await safeHttpsFetch(callbackUrl);
-      if (!invoiceRes.ok) return { content: [{ type: "text", text: `Error: Failed to get invoice from ${domain}` }] };
-      const invoiceData = await invoiceRes.json();
-      if (!invoiceData.pr) return { content: [{ type: "text", text: `Error: No invoice returned from ${domain}` }] };
-      const { status, data } = await apiCall("/api/v1/payments", {
-        method: "POST",
-        body: JSON.stringify({
-          invoice: invoiceData.pr,
-          fee_limit_sats: Math.max(100, Math.floor(amount_sats * 0.01)),
-          ...(LND_HOST && LND_MACAROON ? { ephemeral_lnd_host: LND_HOST, ephemeral_lnd_macaroon: LND_MACAROON } : {}),
-          ...(NWC_CONNECTION_STRING ? { ephemeral_nwc_uri: NWC_CONNECTION_STRING } : {}),
-        }),
-      });
-      if (status === 200 && data.success) {
-        return { content: [{ type: "text", text: JSON.stringify({ success: true, type: "lightning_address", recipient, amount_sats, fee_sats: data.fee_sats || 0, payment_hash: data.payment_hash, message: `Sent ${amount_sats} sats to ${recipient} ⚡` }) }] };
-      }
-      return { content: [{ type: "text", text: `Payment failed: ${data?.detail || data?.error || JSON.stringify(data)}` }] };
-
-    } else if (isStrikeHandle) {
-      const handle = recipient.slice(1); // strip "$"
-      if (!amount_usd && !amount_sats) return { content: [{ type: "text", text: "Error: amount_usd or amount_sats required for Strike payments" }] };
-      const satsToSend = amount_sats || 0;
-      if (resolvedAgent && satsToSend) {
-        const policy = await checkSpendingPolicy(resolvedAgent.id, satsToSend);
-        if (!policy.allowed) return { content: [{ type: "text", text: `Payment blocked: ${policy.reason}` }] };
-      }
-
-      // Try Lightning-first: resolve handle@strike.me via LNURL
-      if (satsToSend > 0) {
-        try {
-          const lightningAddr = `${handle}@strike.me`;
-          const lnurlRes = await safeHttpsFetch(`https://strike.me/.well-known/lnurlp/${encodeURIComponent(handle)}`, { signal: AbortSignal.timeout(5000) });
-          if (lnurlRes.ok) {
-            const lnurlData = await lnurlRes.json();
-            if (lnurlData.status !== "ERROR") {
-              const minSats = Math.ceil((lnurlData.minSendable || 1000) / 1000);
-              const maxSats = Math.floor((lnurlData.maxSendable || 100000000000) / 1000);
-              if (satsToSend >= minSats && satsToSend <= maxSats) {
-                let callbackUrl = `${lnurlData.callback}${lnurlData.callback.includes("?") ? "&" : "?"}amount=${satsToSend * 1000}`;
-                if (memo && lnurlData.commentAllowed) callbackUrl += `&comment=${encodeURIComponent(memo)}`;
-                const invoiceRes = await safeHttpsFetch(callbackUrl, { signal: AbortSignal.timeout(5000) });
-                if (invoiceRes.ok) {
-                  const invoiceData = await invoiceRes.json();
-                  if (invoiceData.pr) {
-                    const { status: payStatus, data: payData } = await apiCall("/api/v1/payments", {
-                      method: "POST",
-                      body: JSON.stringify({
-                        invoice: invoiceData.pr,
-                        fee_limit_sats: Math.max(100, Math.floor(satsToSend * 0.01)),
-                        ...(LND_HOST && LND_MACAROON ? { ephemeral_lnd_host: LND_HOST, ephemeral_lnd_macaroon: LND_MACAROON } : {}),
-                        ...(NWC_CONNECTION_STRING ? { ephemeral_nwc_uri: NWC_CONNECTION_STRING } : {}),
-                      }),
-                    });
-                    if (payStatus === 200 && payData.success) {
-                      return { content: [{ type: "text", text: JSON.stringify({ success: true, type: "strike_handle_via_lightning", recipient, lightning_address: lightningAddr, amount_sats: satsToSend, fee_sats: payData.fee_sats || 0, payment_hash: payData.payment_hash, message: `Sent ${satsToSend} sats to ${recipient} via Lightning (${lightningAddr}) ⚡ — cheaper than Strike API` }) }] };
-                    }
-                    // Lightning failed — fall through to Strike API
-                  }
-                }
-              }
-            }
-          }
-        } catch (_) {
-          // LNURL resolution failed — fall through to Strike API
-        }
-      }
-
-      // Fall back to Strike API
-      const body = { handle, description: memo || `Payment to $${handle}` };
-      if (amount_usd) body.amount_usd = amount_usd;
-      if (satsToSend) body.amount_sats = satsToSend;
-      if (resolvedAgent) body.agent_id = resolvedAgent.id;
-      const { status, data } = await apiCall("/api/v1/strike/pay", {
-        method: "POST",
-        body: JSON.stringify(body),
-      });
-      if (status === 200 && data.success) {
-        return { content: [{ type: "text", text: JSON.stringify({ success: true, type: "strike_handle_via_api", recipient, amount_usd: data.amount_usd, fee_usd: data.fee_usd || 0, payment_id: data.payment_id, message: `Sent to ${recipient} via Strike API 💸 (Lightning not available for this recipient)` }) }] };
-      }
-      return { content: [{ type: "text", text: `Payment failed: ${data?.detail || data?.error || JSON.stringify(data)}` }] };
-
-    } else if (isOnChainBTC) {
-      if (!amount_sats && !amount_usd) return { content: [{ type: "text", text: "Error: amount_sats or amount_usd required for on-chain BTC payments" }] };
-      if (resolvedAgent && amount_sats) {
-        const policy = await checkSpendingPolicy(resolvedAgent.id, amount_sats);
-        if (!policy.allowed) return { content: [{ type: "text", text: `Payment blocked: ${policy.reason}` }] };
-      }
-      const body = { recipient, memo: memo || `On-chain BTC to ${recipient.slice(0, 20)}...` };
-      if (amount_sats) body.amount_sats = amount_sats;
-      if (amount_usd) body.amount_usd = amount_usd;
-      const { status, data } = await apiCall("/api/v1/send", { method: "POST", body: JSON.stringify(body) });
-      if (status === 200 && data.success) {
-        return { content: [{ type: "text", text: JSON.stringify({ success: true, type: "onchain_btc", recipient, amount_sats: data.amount_sats, fee_sats: data.fee_sats || 0, payment_id: data.payment_id, rail: "coinbase", message: `On-chain BTC sent via Coinbase ⛓️` }) }] };
-      }
-      return { content: [{ type: "text", text: `Payment failed: ${data?.detail || data?.error || JSON.stringify(data)}` }] };
-
-    } else {
-      return { content: [{ type: "text", text: `Error: Unrecognized recipient format. Use a BOLT11 invoice (lnbc.../lntb...), Lightning address (user@domain.com), Strike handle ($username), or on-chain Bitcoin address (bc1.../1.../3...).` }] };
-    }
   }
 );
 

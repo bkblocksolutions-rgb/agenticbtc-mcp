@@ -12,7 +12,7 @@ const help = execFileSync(process.execPath, [new URL("../bin/agentbtc.js", impor
 });
 
 assert.equal(pkg.name, "agenticbtc-mcp");
-assert.equal(pkg.version, "1.0.19");
+assert.equal(pkg.version, "1.1.0");
 assert.ok(pkg.files.includes("LICENSE"));
 assert.match(help, /npx agenticbtc-mcp doctor/);
 assert.match(help, /agenticbtc\.io\/activate\?utm_source=npm/);
@@ -36,11 +36,6 @@ assert.doesNotMatch(
   serverSource.slice(serverSource.indexOf('"inspect_x402_challenge"'), serverSource.indexOf('// Start server')),
   /api\/v1\/x402\/v2\/(?:inspect|policy-check)/
 );
-const lightningAddressTool = serverSource.slice(
-  serverSource.indexOf('"send_to_lightning_address"'),
-  serverSource.indexOf('// Tool: Universal send_payment')
-);
-assert.match(lightningAddressTool, /assertPaymentToolsEnabled\(\)/);
 assert.doesNotMatch(serverSource, /post_tweet|get_mentions|search_x|get_own_timeline/);
 assert.doesNotMatch(serverSource, /TWITTER_CONSUMER_KEY|TWITTER_ACCESS_TOKEN|TWITTER_BEARER_TOKEN/);
 

@@ -59,7 +59,7 @@ try {
   assert.equal(first.code, 0, first.stderr);
   assert.match(first.stdout, /No changes were made/);
   assert.deepEqual(events.map(event => event.event_name), ["setup_started", "setup_abandoned"]);
-  assert.equal(events[0].package_version, "1.0.19");
+  assert.equal(events[0].package_version, "1.1.0");
   assert.equal(events[0].install_id, events[1].install_id);
   assert.deepEqual(Object.keys(events[0]).sort(), [
     "arch", "event_name", "install_id", "node_major", "outcome", "package_version", "platform"

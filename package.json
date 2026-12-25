@@ -1,6 +1,6 @@
 {
   "name": "agenticbtc-mcp",
-  "version": "1.0.19",
+  "version": "1.1.0",
   "description": "Payments, receivables, and transaction controls for AI agents. MCP tools for policy, routing, receipts, Lightning, stablecoins, and connected rails.",
   "keywords": [
     "bitcoin",
@@ -49,6 +49,6 @@
   },
   "scripts": {
     "start": "node src/server.js",
-    "test": "node test/onboarding.test.mjs && node test/telemetry.test.mjs"
+    "test": "node test/onboarding.test.mjs && node test/telemetry.test.mjs && node test/payments.test.mjs"
   }
 }
