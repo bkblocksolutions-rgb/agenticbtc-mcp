@@ -67,8 +67,8 @@ export function createPayments(apiCall, env = process.env) {
       return reply({
         success: false,
         status: "waiting_for_owner",
-        message: `${data.detail.message} Once the owner has approved it in the dashboard, send the same payment again ` +
-          "with owner_approval_id. Use check_payment to see the owner's answer.",
+        message: `${data.detail.message} It is sent as soon as the owner approves it in the dashboard, so do not send it again. ` +
+          "Use check_payment with owner_approval_id to see what happened.",
         owner_approval_id: data.detail.owner_approval_id,
         expires_at: data.detail.expires_at,
       });
@@ -161,7 +161,6 @@ export function createPayments(apiCall, env = process.env) {
 
 export function registerPaymentTools(server, payments, resolveAgent) {
   const sats = z.number().int().positive();
-  const approval = z.string().optional().describe("The id of the owner's approval, when paying again after the owner approved");
   const fee = z.number().int().nonnegative().optional().describe("Most to set aside for Lightning fees, in sats (default 100)");
 
   server.tool(
@@ -189,7 +188,7 @@ export function registerPaymentTools(server, payments, resolveAgent) {
   server.tool(
     "pay_lightning_invoice",
     "Pay a Lightning invoice from this agent's wallet, inside the limits its owner set",
-    { invoice: z.string().describe("BOLT11 Lightning invoice to pay"), fee_limit_sats: fee, owner_approval_id: approval },
+    { invoice: z.string().describe("BOLT11 Lightning invoice to pay"), fee_limit_sats: fee },
     ({ invoice, ...rest }) => payments.pay({ recipient: invoice.trim(), ...rest })
   );
 
@@ -201,7 +200,6 @@ export function registerPaymentTools(server, payments, resolveAgent) {
       amount_sats: sats.describe("Amount in satoshis to send"),
       comment: z.string().optional().default("").describe("Optional comment for the recipient"),
       fee_limit_sats: fee,
-      owner_approval_id: approval,
     },
     ({ address, comment, ...rest }) => payments.pay({ recipient: address.trim(), memo: comment, ...rest })
   );
@@ -218,7 +216,6 @@ export function registerPaymentTools(server, payments, resolveAgent) {
       preferred_rail: z.enum(["strike", "nwc", "coinbase"]).optional().describe("Payment account to use. For a Coinbase email, use coinbase"),
       memo: z.string().optional().default("").describe("Optional note"),
       fee_limit_sats: fee,
-      owner_approval_id: approval,
     },
     ({ recipient, ...rest }) => payments.pay({ recipient: recipient.trim(), ...rest })
   );
