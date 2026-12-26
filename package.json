@@ -49,6 +49,6 @@
   },
   "scripts": {
     "start": "node src/server.js",
-    "test": "node test/onboarding.test.mjs && node test/telemetry.test.mjs && node test/payments.test.mjs"
+    "test": "node test/onboarding.test.mjs && node test/telemetry.test.mjs && node test/payments.test.mjs && node test/setup.test.mjs"
   }
 }

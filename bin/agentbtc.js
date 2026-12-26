@@ -93,8 +93,9 @@ function prompt(question) {
 
 // Check if API is reachable
 async function checkApi(apiUrl, apiKey) {
+  // /health answers without looking at the key, so a key is checked against /me.
   try {
-    const response = await fetch(`${apiUrl}/health`, {
+    const response = await fetch(`${apiUrl}${apiKey ? "/api/v1/me" : "/health"}`, {
       headers: apiKey ? { "X-API-Key": apiKey } : {}
     });
     return { status: response.status, ok: response.ok };
@@ -133,14 +134,15 @@ async function setup() {
   const apiTest = await checkApi(apiUrl, apiKey);
   if (!apiTest.ok) {
     await sendTelemetry("api_connection_failed", "failed");
-    console.log(`⚠️  Warning: Cannot reach API at ${apiUrl} (${apiTest.status})`);
-    if (apiTest.error) {
-      console.log(`   Error: ${apiTest.error}`);
-    }
-  } else {
-    await sendTelemetry("api_connected", "success");
-    console.log("✅ API connection successful");
+    console.log([401, 403].includes(apiTest.status)
+      ? "❌ AgenticBTC did not accept this API key."
+      : `❌ Cannot reach AgenticBTC at ${apiUrl} (${apiTest.error || apiTest.status}).`);
+    console.log("\nSetup is not finished. No changes were made.");
+    process.exitCode = 1;
+    return;
   }
+  await sendTelemetry("api_connected", "success");
+  console.log("✅ API connection successful");
   
   // Prepare Claude Desktop config
   const configPath = getClaudeConfigPath();
@@ -154,7 +156,10 @@ async function setup() {
         config.mcpServers = {};
       }
     } catch (error) {
-      console.log(`⚠️  Warning: Could not parse existing config: ${error.message}`);
+      console.log(`❌ Could not read ${configPath}: ${error.message}`);
+      console.log("\nSetup is not finished. No changes were made. Fix that file, then run this again.");
+      process.exitCode = 1;
+      return;
     }
   }
   
