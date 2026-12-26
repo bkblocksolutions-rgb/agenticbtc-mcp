@@ -33,6 +33,7 @@ async function setup(key, existing) {
   child.stdout.on("data", (data) => {
     output += data;
     if (/: $/.test(output) && answers.length) child.stdin.write(`${answers.shift()}\n`);
+    if (!answers.length) child.stdin.end();
   });
   const code = await new Promise((resolve) => child.on("close", resolve));
   return { code, output, saved: existsSync(file) ? readFileSync(file, "utf8") : null };
