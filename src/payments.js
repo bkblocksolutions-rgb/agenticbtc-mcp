@@ -8,14 +8,10 @@
 
 import crypto from "node:crypto";
 import { z } from "zod";
+import { reason } from "./account.js";
 
 const reply = (value) => ({ content: [{ type: "text", text: JSON.stringify(value, null, 2) }] });
 const refuse = (message, extra = {}) => ({ ...reply({ success: false, status: "not_sent", message, ...extra }), isError: true });
-
-function reason(data, status) {
-  const detail = data?.detail ?? data?.error ?? data?.message;
-  return (typeof detail === "string" ? detail : detail?.message) || `The AgenticBTC server answered with an error (${status}).`;
-}
 
 const NOT_KNOWN = "The answer was lost, so this payment may or may not have gone through. " +
   "Do not send it again. Use check_payment to see what happened.";
@@ -29,8 +25,8 @@ export function createPayments(apiCall, env = process.env) {
     const { status, data } = await apiCall("/api/v1/me");
     if (status === 200 && data?.agent_id) return null;
     if (status === 200) {
-      return "This is an owner key, which has no agent limits. Use the agent's own key: " +
-        "in the dashboard, open the agent's wallet and turn on payments by this agent.";
+      return "This is an account key, which has no agent limits. Use the agent's own key: " +
+        "in the dashboard, under Integrations, create an integration key for the wallet.";
     }
     return "The API key was not accepted.";
   }
@@ -136,6 +132,37 @@ export function createPayments(apiCall, env = process.env) {
     return reply({ invoice_id, paid: data.status === "credited", status: data.status, amount_sats: data.invoice?.amount_sats });
   }
 
+  /** Get a Bitcoin address whose payments are added to the agent's wallet. */
+  async function createAddress({ amount_sats, description }, agentId) {
+    const { data, problem } = await ask("/api/v1/receive/address", {
+      method: "POST",
+      body: JSON.stringify({ amount_sats, description, ...(agentId ? { agent_id: agentId } : {}) }),
+    });
+    if (problem) return problem;
+    return reply({
+      success: true, address_id: data.id, address: data.address, uri: data.uri, requested_sats: data.requested_sats,
+      message: "Give the payer the address or the uri. The wallet gets what arrives, after one confirmation. Use check_bitcoin_address to see it.",
+    });
+  }
+
+  async function checkAddress({ address_id }) {
+    const { data, problem } = await ask(`/api/v1/receive/address/${encodeURIComponent(address_id)}`);
+    if (problem) return problem;
+    const { address, status, requested_sats, received_sats, confirming_sats, payments, checked } = data;
+    return reply({ success: true, address_id, address, status, requested_sats, received_sats, confirming_sats, payments, checked });
+  }
+
+  /** Show what a payment would cost. Never sends anything. */
+  async function estimate({ recipient, amount_sats }) {
+    const { data, problem } = await ask("/api/v1/payments/estimate", { method: "POST", body: JSON.stringify({ recipient, amount_sats }) });
+    return problem || reply(data);
+  }
+
+  async function rails({ recipient }) {
+    const { data, problem } = await ask(`/api/v1/payments/rails${recipient ? `?recipient=${encodeURIComponent(recipient)}` : ""}`);
+    return problem || reply(data);
+  }
+
   async function ownAgentId() {
     const { data, problem } = await ask("/api/v1/me");
     if (problem) return { problem };
@@ -156,10 +183,10 @@ export function createPayments(apiCall, env = process.env) {
     return problem || reply({ success: true, message: "Payments by this agent are paused. Only the owner can restart them." });
   }
 
-  return { pay, checkPayment, createInvoice, checkInvoice, limits, pause };
+  return { pay, checkPayment, createInvoice, checkInvoice, createAddress, checkAddress, estimate, rails, limits, pause };
 }
 
-export function registerPaymentTools(server, payments, resolveAgent) {
+export function registerPaymentTools(server, payments, findWallet) {
   const sats = z.number().int().positive();
   const fee = z.number().int().nonnegative().optional().describe("Most to set aside for Lightning fees, in sats (default 100)");
 
@@ -169,13 +196,9 @@ export function registerPaymentTools(server, payments, resolveAgent) {
     {
       amount_sats: sats.describe("Amount in satoshis"),
       description: z.string().optional().default("AgenticBTC MCP payment").describe("Invoice description"),
-      agent: z.string().optional().describe("Wallet name or ID. Only needed with an owner key"),
+      agent: z.string().optional().describe("Wallet name or ID. Only needed with an account key"),
     },
-    async ({ agent, ...invoice }) => {
-      if (!agent) return payments.createInvoice(invoice);
-      const wallet = await resolveAgent(agent).catch(() => null);
-      return wallet ? payments.createInvoice(invoice, wallet.id) : refuse(`Wallet '${agent}' was not found`, { status: "error" });
-    }
+    async ({ agent, ...invoice }) => payments.createInvoice(invoice, agent && (await findWallet(agent)).agent_id)
   );
 
   server.tool(
@@ -183,6 +206,41 @@ export function registerPaymentTools(server, payments, resolveAgent) {
     "See whether an invoice made with create_lightning_invoice has been paid",
     { invoice_id: z.string().describe("The invoice_id from create_lightning_invoice") },
     (args) => payments.checkInvoice(args)
+  );
+
+  server.tool(
+    "create_bitcoin_address",
+    "Get a Bitcoin address (bc1...) so this agent's wallet gets paid on the Bitcoin network. For small or quick payments, create_lightning_invoice is better",
+    {
+      amount_sats: sats.optional().describe("Amount to suggest to the payer. They can send more or less"),
+      description: z.string().max(250).optional().describe("Your own note on what the payment is for. The payer doesn't see it"),
+      agent: z.string().optional().describe("Wallet name or ID. Only needed with an account key"),
+    },
+    async ({ agent, ...request }) => payments.createAddress(request, agent && (await findWallet(agent)).agent_id)
+  );
+
+  server.tool(
+    "check_bitcoin_address",
+    "See what has arrived at an address made with create_bitcoin_address. A payment is added to the wallet after one confirmation, usually 10 minutes to an hour",
+    { address_id: z.string().describe("The address_id from create_bitcoin_address") },
+    (args) => payments.checkAddress(args)
+  );
+
+  server.tool(
+    "estimate_payment",
+    "Show what a payment would cost now with each connected account, and how such payments have gone before. Never sends anything.",
+    {
+      recipient: z.string().describe("Who would be paid"),
+      amount_sats: sats.optional().describe("Amount in satoshis. Leave out for an invoice"),
+    },
+    (args) => payments.estimate(args)
+  );
+
+  server.tool(
+    "list_payment_rails",
+    "Show which payment accounts (Strike, NWC wallet, Coinbase) are connected, and which of them can pay a recipient",
+    { recipient: z.string().optional().describe("Who would be paid") },
+    (args) => payments.rails(args)
   );
 
   server.tool(
@@ -207,15 +265,15 @@ export function registerPaymentTools(server, payments, resolveAgent) {
   server.tool(
     "send_payment",
     "Send a payment from this agent's wallet, inside the limits its owner set. Pays a Lightning invoice, a Lightning address " +
-      "(user@domain.com), a Strike handle ($username), USDC to a Base address (0x...), or a Coinbase user's email.",
+      "(user@domain.com), a Strike handle ($username), a Bitcoin address (bc1...), USDC to a Base address (0x...), or a Coinbase user's email.",
     {
-      recipient: z.string().describe("Lightning invoice, Lightning address, Strike handle ($username), Base address (0x...) or Coinbase email"),
+      recipient: z.string().describe("Lightning invoice, Lightning address, Strike handle ($username), Bitcoin address (bc1...), Base address (0x...) or Coinbase email"),
       amount_sats: sats.optional().describe("Amount in satoshis. Leave out for an invoice"),
       amount_usd: z.number().positive().optional().describe("Amount in US dollars, instead of amount_sats"),
       amount_usdc: z.number().positive().optional().describe("Amount in USDC, sent through Coinbase"),
       preferred_rail: z.enum(["strike", "nwc", "coinbase"]).optional().describe("Payment account to use. For a Coinbase email, use coinbase"),
       memo: z.string().optional().default("").describe("Optional note"),
-      fee_limit_sats: fee,
+      fee_limit_sats: fee.describe("Most the fee may be, in sats. Lightning: 100 if left out. A Bitcoin address: the owner's own setting"),
     },
     ({ recipient, ...rest }) => payments.pay({ recipient: recipient.trim(), ...rest })
   );

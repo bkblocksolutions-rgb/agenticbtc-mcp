@@ -32,7 +32,7 @@ const read = (result) => JSON.parse(result.content[0].text);
 }
 
 for (const [answers, env, expected] of [
-  [{ "/api/v1/me": { status: 200, data: { is_owner: true } } }, {}, /owner key/],
+  [{ "/api/v1/me": { status: 200, data: { is_owner: true } } }, {}, /account key/],
   [{ "/api/v1/me": { status: 401, data: {} } }, {}, /not accepted/],
   [{ "/api/v1/me": new Error("offline") }, {}, /Nothing was sent/],
   [{}, { AGENTICBTC_ENABLE_PAYMENT_TOOLS: "0" }, /turned off/],

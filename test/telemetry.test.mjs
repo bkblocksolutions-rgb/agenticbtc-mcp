@@ -35,14 +35,10 @@ function runSetup(extraEnv = {}) {
     });
     let stdout = "";
     let stderr = "";
-    let answeredApiUrl = false;
     let answeredApiKey = false;
     child.stdout.on("data", chunk => {
       stdout += chunk;
-      if (!answeredApiUrl && stdout.includes("AgenticBTC API URL")) {
-        answeredApiUrl = true;
-        child.stdin.write("\n");
-      } else if (answeredApiUrl && !answeredApiKey && stdout.includes("Paste your AgenticBTC owner API key")) {
+      if (!answeredApiKey && stdout.includes("Paste the agent's own key")) {
         answeredApiKey = true;
         child.stdin.write("\n");
         child.stdin.end();
