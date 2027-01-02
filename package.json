@@ -33,11 +33,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/bkblocksolutions-rgb/agenticbtc-mcp.git"
+    "url": "https://github.com/BK-Block-Solutions/agenticbtc-mcp.git"
   },
   "homepage": "https://agenticbtc.io",
   "bugs": {
-    "url": "https://github.com/bkblocksolutions-rgb/agenticbtc-mcp/issues"
+    "url": "https://github.com/BK-Block-Solutions/agenticbtc-mcp/issues"
   },
   "author": {
     "name": "AgenticBTC",

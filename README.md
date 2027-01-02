@@ -149,7 +149,7 @@ package.json      npm package metadata
 
 - Security-sensitive reports: `support@agenticbtc.io`
 - Documentation: [agenticbtc.io/docs](https://agenticbtc.io/docs)
-- Issues: [GitHub Issues](https://github.com/bkblocksolutions-rgb/agenticbtc-mcp/issues)
+- Issues: [GitHub Issues](https://github.com/BK-Block-Solutions/agenticbtc-mcp/issues)
 
 ## License
 
