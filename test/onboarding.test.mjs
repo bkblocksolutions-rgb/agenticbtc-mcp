@@ -12,7 +12,7 @@ const help = execFileSync(process.execPath, [new URL("../bin/agentbtc.js", impor
 });
 
 assert.equal(pkg.name, "agenticbtc-mcp");
-assert.equal(pkg.version, "1.1.0");
+assert.equal(pkg.version, "1.1.1");
 assert.ok(pkg.files.includes("LICENSE"));
 assert.match(help, /npx agenticbtc-mcp doctor/);
 assert.match(help, /agenticbtc\.io\/activate\?utm_source=npm/);

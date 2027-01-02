@@ -16,7 +16,7 @@ The Payment Firewall test requires no account, wallet, signer, or payment creden
 
 - Node.js 18 or newer
 - A free AgenticBTC account and the agent's own key for hosted tools
-- An MCP-compatible client such as OpenClaw or Claude Desktop
+- An MCP-compatible client. To make payments, use an agent that is willing to send them, such as OpenClaw. Claude Desktop works for balances, limits and invoices, but Claude may decline to send bitcoin
 - A connected payment rail only when you are ready to execute real payments
 
 ## Install and verify with no account
@@ -40,7 +40,7 @@ npx agenticbtc-mcp@latest doctor
    If you exit without a key, it makes no changes. For another app, use the settings below.
 4. Restart the app and ask it: "Check my AgenticBTC setup." It says what works and what is still missing. `npx agenticbtc-mcp@latest status` shows the same.
 
-The agent can now show its balance and limits. To let it pay, the owner does this once in the dashboard:
+The agent can now show its balance and limits, and create invoices once Strike is connected. Whether it will send a payment also depends on its AI model: Claude may decline, and OpenClaw with an OpenAI model has paid. To allow payments, the owner does this once in the dashboard:
 
 1. Connect a payment account: Strike, a wallet with Nostr Wallet Connect (NWC), or Coinbase for USDC.
 2. Allot some sats to the wallet.

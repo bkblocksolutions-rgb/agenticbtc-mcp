@@ -1,6 +1,6 @@
 {
   "name": "agenticbtc-mcp",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Payments, receivables, and transaction controls for AI agents. MCP tools for policy, routing, receipts, Lightning, stablecoins, and connected rails.",
   "keywords": [
     "bitcoin",

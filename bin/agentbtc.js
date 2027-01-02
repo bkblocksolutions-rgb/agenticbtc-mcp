@@ -115,7 +115,7 @@ function printSetup({ wallet, connected_payment_accounts: accounts, balance_sats
 async function setup() {
   await sendTelemetry("setup_started");
   console.log("AgenticBTC MCP setup for Claude Desktop\n");
-  console.log("Lets an AI agent pay and get paid from its own wallet, inside limits you set.\n");
+  console.log("Lets Claude check a wallet's balance and limits, and create invoices to get paid. Claude may decline to send bitcoin.\n");
   console.log("You need the agent's own key:");
   console.log(`  1. Create a free account: ${ACTIVATE_URL}`);
   console.log(`  2. In the dashboard, create a wallet: ${DASHBOARD_URL}`);
